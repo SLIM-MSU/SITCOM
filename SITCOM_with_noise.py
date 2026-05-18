@@ -3,7 +3,9 @@ import os
 import argparse
 import yaml
 import torch
+import numpy as np
 import torchvision.transforms as transforms
+from torchvision.utils import save_image
 import matplotlib.pyplot as plt
 from PIL import Image
 from guided_diffusion.condition_methods import get_conditioning_method
@@ -29,10 +31,12 @@ parser.add_argument('--device', type=str, default='cpu')
 parser.add_argument('--learning_rate', type=float, default=0.02)
 parser.add_argument('--num_steps', type=int, default=30)
 parser.add_argument('--n_step', type=int, default=20)
-parser.add_argument('--threshold', type=int, default=30)
+parser.add_argument('--noiselevel', type=float, default=0.05)
 parser.add_argument('--random_seed', type=int, default=123)
 
 args = parser.parse_args()
+if args.device == 'cuda':
+    args.device = f'cuda:{args.gpu}'
 
 def compute_psnr(img1, img2):
     mse = np.mean((img1 - img2) ** 2)
@@ -41,6 +45,9 @@ def compute_psnr(img1, img2):
     max_pixel = 1.0  # Assuming the image is normalized to [0, 1]
     psnr = 20 * np.log10(max_pixel / (mse**0.5))
     return psnr.item()
+
+def denorm_to_01(x):
+    return torch.clamp((x + 1) / 2, 0, 1)
 
 def load_yaml(file_path: str) -> dict:
     with open(file_path) as f:
@@ -62,6 +69,13 @@ measure_config = task_config['measurement']
 operator = get_operator(device=args.device, **measure_config['operator'])
 noiser = get_noise(**measure_config['noise'])
 
+# Infer working resolution from task config (falls back to 256x256).
+op_in_shape = measure_config['operator'].get('in_shape', None)
+if op_in_shape is not None and len(op_in_shape) >= 4:
+    img_h, img_w = int(op_in_shape[-2]), int(op_in_shape[-1])
+else:
+    img_h, img_w = 256, 256
+
 
 # Prepare conditioning method
 cond_config = task_config['conditioning']
@@ -76,11 +90,21 @@ sample_fn = partial(sampler.p_sample_loop, model=model, measurement_cond_fn=meas
 
 # Prepare dataloader
 data_config = task_config['data']
+if args.file_path:                        
+    data_config['root'] = args.file_path  
 # transform = transforms.Compose([transforms.ToTensor(),
 #                                 transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
-transform = transforms.Compose([transforms.ToTensor()])
+if measure_config['operator']['name'] == 'super_resolution':
+    # Keep original input size for SR unless you explicitly resize in dataset/files.
+    transform = transforms.Compose([transforms.ToTensor()])
+else:
+    transform = transforms.Compose([
+        transforms.Resize((img_h, img_w)),
+        transforms.ToTensor()
+    ])
 dataset = get_dataset(**data_config, transforms=transform)
 loader = get_dataloader(dataset, batch_size=1, num_workers=0, train=False)
+dataset_fpaths = getattr(dataset, 'fpaths', None)
 
 # Exception) In case of inpainting, we need to generate a mask 
 if measure_config['operator']['name'] == 'inpainting':
@@ -88,18 +112,18 @@ if measure_config['operator']['name'] == 'inpainting':
        **measure_config['mask_opt']
     )
 # Or define mask
-mask = torch.ones(1,3,256,256)
-mask[:,:,70:200,70:190]=0  
+mask = torch.ones(1, 3, img_h, img_w)
+mask[:, :, int(70 * img_h / 256):int(200 * img_h / 256), int(70 * img_w / 256):int(190 * img_w / 256)] = 0
 mask = mask.to(args.device)
 scheduler = DDIMScheduler()
 
 
 def mask_A(image,mask):
-    return (image*mask).to(device)
+    return (image*mask).to(args.device)
 
 # our sampler method
-def optimize_input(input,  sqrt_one_minus_alpha_cumprod, sqrt_alpha_cumprod, t, num_steps, learning_rate):
-    input_tensor = torch.randn(1, model.in_channels, 256, 256, requires_grad=True)
+def optimize_input(input,  sqrt_one_minus_alpha_cumprod, sqrt_alpha_cumprod, t, num_steps, learning_rate, mask=None):
+    input_tensor = torch.randn(1, model.in_channels, img_h, img_w, requires_grad=True)
     input_tensor.data = input.clone().to(args.device)
     optimizer = torch.optim.Adam([input_tensor], lr=learning_rate)
     tt = (torch.ones(1) * t).to(args.device)
@@ -110,9 +134,14 @@ def optimize_input(input,  sqrt_one_minus_alpha_cumprod, sqrt_alpha_cumprod, t, 
         noise_pred = noise_pred[:, :3]
         pred_x0 = (input_tensor.to(args.device) -sqrt_one_minus_alpha_cumprod * noise_pred) / sqrt_alpha_cumprod
         pred_x0= torch.clamp(pred_x0, -1, 1)
-        out =operator.forward(pred_x0)
+        if mask is not None:
+            out = operator.forward(pred_x0, mask=mask)
+        else:
+            out = operator.forward(pred_x0)
         loss = torch.norm(out-y_n)**2
-        if loss < args.threshold*torch.sqrt(torch.tensor(len(y), dtype=torch.float32)):
+        height, width = y.shape[-2], y.shape[-1]
+        product = height * width *3
+        if loss < (args.noiselevel + 0.001)**2 * torch.tensor(product, dtype=torch.float32):
             break   
         loss.backward(retain_graph=True)    
         optimizer.step()
@@ -142,18 +171,27 @@ dtype = torch.float32
 
 
 times =[]
-for i, ref_img in enumerate(loader):
+for image_idx, ref_img in enumerate(loader):
     psnrs = []
     best_img = []
     best_img.append(None)
     ref_img = ref_img.to(dtype).to(args.device)
     ref_img = ref_img * 2 - 1
-    if measure_config['operator'] ['name'] == 'inpainting':
-        mask = mask
-        measurement_cond_fn = partial(cond_method.conditioning, mask=mask)
-        sample_fn = partial(sample_fn, measurement_cond_fn=measurement_cond_fn)
 
-        # Forward measurement model (Ax + n)
+    # For SR, always follow each image's original resolution.
+    if measure_config['operator']['name'] == 'super_resolution':
+        cur_h, cur_w = int(ref_img.shape[-2]), int(ref_img.shape[-1])
+        if (cur_h, cur_w) != (img_h, img_w):
+            img_h, img_w = cur_h, cur_w
+            measure_config['operator']['in_shape'] = (1, 3, img_h, img_w)
+            operator = get_operator(device=args.device, **measure_config['operator'])
+            cond_method = get_conditioning_method(cond_config['method'], operator, noiser, **cond_config['params'])
+        if image_idx == 0:
+            print(f"Super-resolution running at original size: {img_h}x{img_w}")
+
+    if measure_config['operator']['name'] == 'inpainting':
+        mask = mask_gen(ref_img).to(args.device)   
+        measurement_cond_fn = partial(cond_method.conditioning, mask=mask)
         y = operator.forward(ref_img, mask=mask)
         y_n = noiser(y)
 
@@ -161,15 +199,14 @@ for i, ref_img in enumerate(loader):
         # Forward measurement model (Ax + n)
         y = operator.forward(ref_img)
         y_n = noiser(y)
-    y_n.requires_grad = False
 
 
     # start reverse sampling with pretrain diffusion model
-    input =torch.randn((1, 3, 256, 256), device=args.device, dtype=dtype)
+    input = torch.randn((1, 3, img_h, img_w), device=args.device, dtype=dtype)
     noise = torch.randn(input.shape)*((1-scheduler.alphas_cumprod[-1])**0.5)
-    input = torch.tensor(input)*((scheduler.alphas_cumprod[-1])**0.5) + noise.to(args.device)
+    input = input.clone().detach()*((scheduler.alphas_cumprod[-1])**0.5) + noise.to(args.device)
     start_time = time.time() 
-    for i, t in enumerate(scheduler.timesteps):
+    for step_idx, t in enumerate(scheduler.timesteps):
             prev_timestep = t - step_size
             #print(prev_timestep.dtype)
             alpha_prod_t = scheduler.alphas_cumprod[t]
@@ -179,7 +216,25 @@ for i, ref_img in enumerate(loader):
             sqrt_one_minus_alpha_cumprod = beta_prod_t**0.5
 
             for k in range(1):
-                input, pred_original_sample = optimize_input(input.clone(), sqrt_one_minus_alpha_cumprod, alpha_prod_t**0.5, t, num_steps=args.num_steps, learning_rate=args.learning_rate)
+                input, pred_original_sample = optimize_input(
+                    input.clone(),
+                    sqrt_one_minus_alpha_cumprod,
+                    alpha_prod_t**0.5,
+                    t,
+                    num_steps=args.num_steps,
+                    learning_rate=args.learning_rate,
+                    mask=mask if measure_config['operator']['name'] == 'inpainting' else None,
+                )
+
+                if measure_config['operator']['name'] == 'inpainting':
+                    with torch.enable_grad():
+                        ps_x0 = pred_original_sample.detach().requires_grad_(True)
+                        y_hat = operator.forward(ps_x0, mask=mask)
+                        ps_loss = torch.norm(y_hat - y_n) ** 2
+                        ps_grad = torch.autograd.grad(ps_loss, ps_x0)[0]
+                    scale = cond_config['params']['scale']
+                    pred_original_sample = pred_original_sample - scale * ps_grad.detach()
+                    pred_original_sample = torch.clamp(pred_original_sample, -1, 1)            
                 input= pred_original_sample * alpha_prod_t**0.5+(1-alpha_prod_t)**0.5*torch.randn(input.size()).to(args.device)
             input = pred_original_sample * alpha_prod_t_prev**0.5+(1-alpha_prod_t_prev)**0.5*torch.randn(input.size()).to(args.device)
     
@@ -187,11 +242,40 @@ for i, ref_img in enumerate(loader):
     end_time = time.time()  # End timer
     elapsed_time = end_time - start_time  # Calculate elapsed time
     times.append(elapsed_time)  # Store the time
-    print(f"Processing time for image {i + 1}: {elapsed_time:.2f} seconds")
+    print(f"Processing time for image {image_idx + 1}: {elapsed_time:.2f} seconds")
 
     psnr_value =np.max(psnrs)
     print(f"After diffusion PSNR: {psnr_value} dB")
-    out = (pred_original_sample + 1) / 2
-    out_image = out.squeeze(0).permute(1, 2, 0).detach().cpu().numpy()
+    if best_img[0] is not None:
+        out = torch.from_numpy(best_img[0]).permute(2, 0, 1).unsqueeze(0).float().to(args.device)
+    else:
+        out = denorm_to_01(pred_original_sample)
+
+    if args.save_path:
+        os.makedirs(args.save_path, exist_ok=True)
+        save_file = os.path.join(args.save_path, f"result_image_{image_idx}.png")
+        save_image(out, save_file)
+
+        # Save input/measurement for side-by-side inspection.
+        input_file = os.path.join(args.save_path, f"input_image_{image_idx}.png")
+        save_image(denorm_to_01(ref_img), input_file)
+
+        if measure_config['operator']['name'] == 'super_resolution':
+            meas_vis = operator.transpose(y_n).clamp(-1, 1)
+            meas_lr_file = os.path.join(args.save_path, f"measurement_lr_{image_idx}.png")
+            save_image(torch.clamp((y_n + 1) / 2, 0, 1), meas_lr_file)
+        else:
+            meas_vis = y_n.clamp(-1, 1)
+        meas_file = os.path.join(args.save_path, f"measurement_image_{image_idx}.png")
+        save_image(denorm_to_01(meas_vis), meas_file)
+
+        panel = torch.cat([denorm_to_01(ref_img), denorm_to_01(meas_vis), out], dim=3)
+        panel_file = os.path.join(args.save_path, f"compare_panel_{image_idx}.png")
+        save_image(panel, panel_file)
+
+        # Save original source resolution when dataset path is available.
+        if dataset_fpaths is not None and image_idx < len(dataset_fpaths):
+            src_file = os.path.join(args.save_path, f"input_original_{image_idx}.png")
+            Image.open(dataset_fpaths[image_idx]).convert('RGB').save(src_file)
 
 
